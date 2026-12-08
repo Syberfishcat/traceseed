@@ -1,0 +1,55 @@
+{
+ "swagger": "2.0",
+ "info": {
+  "title": "Station service (example)",
+  "version": "1"
+ },
+ "paths": {
+  "/api/v1/stationservice/stations": {
+   "get": {
+    "summary": "List all stations",
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/api/v1/stationservice/stations/name/{stationIdForName}": {
+   "get": {
+    "summary": "Name of a station",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "stationIdForName",
+      "type": "string",
+      "required": true
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  },
+  "/api/v1/stationservice/stations/id/{stationNameForId}": {
+   "get": {
+    "summary": "Id of a station",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "stationNameForId",
+      "type": "string",
+      "required": true
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "ok"
+     }
+    }
+   }
+  }
+ }
+}

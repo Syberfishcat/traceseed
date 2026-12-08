@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "traceseed"
+version = "1.0.0"
+description = "Input values for black-box REST API test generation from distributed traces"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Qisheng Yuan"}]
+requires-python = ">=3.8"
+
+[project.scripts]
+traceseed = "traceseed.__main__:main"
+
+[tool.setuptools]
+packages = ["traceseed"]

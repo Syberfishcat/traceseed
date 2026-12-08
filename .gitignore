@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+*.jsonl
+overlay*.json
+bindings*.json
+reads*.json
+!example/*.jsonl
