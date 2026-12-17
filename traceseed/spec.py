@@ -1,70 +1,96 @@
-"""Helpers for a Swagger 2.0 / OpenAPI specification: operations, matching and overlay targets."""
+"""Reading the API specification (Swagger 2.0).
+
+An operation is a dict:
+    key          "GET /api/v1/stationservice/stations/{id}"
+    method       "GET"
+    path         "/api/v1/stationservice/stations/{id}"
+    regex        matches concrete paths of this operation
+    path_params  names of the path parameters, e.g. ["id"]
+    spec         the operation's part of the specification (parameters, ...)
+"""
 import json
 import re
 import urllib.parse
 
 
-def spec_ops(spec):
-    """All operations of the specification, with a regular expression for their path."""
+def operations(spec):
+    """All operations in the specification."""
     ops = []
-    for p, it in spec["paths"].items():
-        rx = re.compile("^" + re.sub(r"\\{[^}]+\\}", "[^/]+", re.escape(p)) + "$")
-        names = re.findall(r"{([^}]+)}", p)
-        for m, op in it.items():
-            ops.append({"key": "%s %s" % (m.upper(), p), "method": m.upper(), "path": p, "rx": rx,
-                        "names": names, "op": op})
+    for path, methods in spec["paths"].items():
+        # "/stations/{id}" -> "^/stations/[^/]+$"
+        regex = re.compile("^" + re.sub(r"\\{[^}]+\\}", "[^/]+", re.escape(path)) + "$")
+        path_params = re.findall(r"{([^}]+)}", path)
+        for method, details in methods.items():
+            ops.append({"key": "%s %s" % (method.upper(), path), "method": method.upper(), "path": path,
+                        "regex": regex, "path_params": path_params, "spec": details})
     return ops
 
 
-def match_op(ops, method, path):
-    """The specified operation that a concrete request belongs to, or None."""
-    p = path.split("?")[0]
+def find_operation(ops, method, path):
+    """The operation that a recorded request belongs to, or None."""
+    path = path.split("?")[0]
     best = None
-    for o in ops:
-        if o["method"] == method and o["rx"].match(p):
-            if best is None or p.count("{") < best["path"].count("{") or len(o["names"]) < len(best["names"]):
-                best = o
+    for op in ops:
+        if op["method"] != method or not op["regex"].match(path):
+            continue
+        # Kept exactly as in the thesis experiment. In practice: a path without
+        # parameters wins, otherwise the last matching operation does.
+        if (best is None or path.count("{") < best["path"].count("{")
+                or len(op["path_params"]) < len(best["path_params"])):
+            best = op
     return best
 
 
-def request_fields(o, r):
-    """Path, query and body values of a recorded request, named by the specification."""
-    u = urllib.parse.urlsplit(r["path"])
-    tpl = o["path"].strip("/").split("/")
-    segs = [urllib.parse.unquote(x) for x in u.path.strip("/").split("/")]
-    path = {t[1:-1]: x for t, x in zip(tpl, segs) if t.startswith("{")}
-    query = {k: v for k, vs in urllib.parse.parse_qs(u.query).items() for v in vs}
+def recorded_values(op, exchange):
+    """The values a recorded request sent, named as in the specification.
+
+    Returns {"path": {...}, "query": {...}, "body": parsed JSON or None}, plus
+    "body_name" (the name of the body parameter) if the operation has a body.
+    """
+    url = urllib.parse.urlsplit(exchange["path"])
+    template = op["path"].strip("/").split("/")
+    segments = [urllib.parse.unquote(s) for s in url.path.strip("/").split("/")]
+    path = {t[1:-1]: s for t, s in zip(template, segments) if t.startswith("{")}
+    query = {k: v for k, vs in urllib.parse.parse_qs(url.query).items() for v in vs}
     try:
-        body = json.loads(r["req"]) if r["req"] else None
+        body = json.loads(exchange["req"]) if exchange["req"] else None
     except ValueError:
         body = None
     out = {"path": path, "query": query, "body": body}
-    for prm in o["op"].get("parameters", []):
-        if prm.get("in") == "body":
-            out["body_name"] = prm.get("name")
+    for param in op["spec"].get("parameters", []):
+        if param.get("in") == "body":
+            out["body_name"] = param.get("name")
     return out
 
 
-def target_of(spec, o, dep):
-    """Overlay target for a request field, or None (only top-level fields are addressed).
-    Swagger 2.0: path/query parameters take `x-example`, list bodies take an `example` on
-    the item schema, object bodies on the definition's property."""
-    params = o["op"].get("parameters", [])
-    base = "$.paths['%s'].%s.parameters" % (o["path"], o["method"].lower())
-    if dep["where"] in ("path", "query"):
-        for i, prm in enumerate(params):
-            if prm.get("in") == dep["where"] and prm.get("name") == dep["field"]:
+def overlay_target(spec, op, field):
+    """Where in the specification an example for a request field goes.
+
+    `field` is a dict with "where" ("path", "query" or "body"), "field" (the
+    name) and, for a body that is a list, "list": True.
+
+    Returns (JSONPath of the target, key to set) or None. Only top-level fields
+    can get an example:
+      path/query parameter -> the parameter,               key "x-example"
+      list body            -> the item schema of the body, key "example"
+      object body          -> the property in definitions, key "example"
+    """
+    params = op["spec"].get("parameters", [])
+    base = "$.paths['%s'].%s.parameters" % (op["path"], op["method"].lower())
+    if field["where"] in ("path", "query"):
+        for i, param in enumerate(params):
+            if param.get("in") == field["where"] and param.get("name") == field["field"]:
                 return "%s[%d]" % (base, i), "x-example"
         return None
-    for i, prm in enumerate(params):
-        if prm.get("in") != "body":
+    for i, param in enumerate(params):
+        if param.get("in") != "body":
             continue
-        sch = prm.get("schema", {})
-        if dep.get("list"):
-            if sch.get("type") == "array" and sch.get("items", {}).get("type") in ("string", "integer"):
+        schema = param.get("schema", {})
+        if field.get("list"):
+            if schema.get("type") == "array" and schema.get("items", {}).get("type") in ("string", "integer"):
                 return "%s[%d].schema.items" % (base, i), "example"
             return None
-        defn = sch.get("$ref", "").split("/")[-1]
-        if defn and dep["field"] in spec.get("definitions", {}).get(defn, {}).get("properties", {}):
-            return "$.definitions.%s.properties.%s" % (defn, dep["field"]), "example"
+        definition = schema.get("$ref", "").split("/")[-1]
+        if definition and field["field"] in spec.get("definitions", {}).get(definition, {}).get("properties", {}):
+            return "$.definitions.%s.properties.%s" % (definition, field["field"]), "example"
     return None

@@ -1,83 +1,82 @@
-"""Step 3: choose one existing value for every request field, and write the overlay.
+"""Step 3: pick one existing value for each request field, and write the overlay.
 
-Candidate values come from the successful HTTP responses of the learning run and, if
-given, from fresh reads made after the database restore (these win). A candidate is a
-value together with the operation that returned it (the *producer*) and the JSON field it
-was in, e.g. ``("GET /stations", "id", "shanghai")``.
+Where values come from: every scalar in a successful response of the learning
+run, and of `traceseed reads` if given (those win). Each such value is a
+*candidate*. It remembers which operation returned it and in which JSON
+field, for example: GET /stations, field "id", value "st-001".
 
-A candidate fits a request field if their names share a word (``stationId`` and ``id``).
-If several fit, a rule ranks them. There are three rules, one per arm of the thesis:
+A candidate can fill a request field if their names share a word
+(`stationId` and `id`). Usually several candidates fit, and a rule picks one.
+The three rules are the three versions compared in the thesis:
 
-``http``   (simple HTTP)
-    1. exact field name, 2. more shared words, 3. the producer's path names the field's
-    resource (``/stations`` for ``stationId``), 4. ... the requesting operation's resource,
-    5. same service, 6. GET producer, 7. no path parameters, 8. shorter path.
-``strong`` (strong HTTP)
-    GET producers only, and the path criteria (3, 4, 5) come before the name criteria (1, 2).
-``trace``
-    As ``http``, but first: producers whose traces read the table of a lookup of this
-    field, and among them the response field named like the searched column. This is
-    where traces help: for ``GET /stations/name/{stationIdForName}`` the name suggests both
-    a station id and a station name, but the trace shows ``where id=?``.
+  http    compare names only (HTTP_ORDER below)
+  strong  only values from GET responses, and the path counts before the
+          field name (STRONG_ORDER below)
+  trace   like http, but first prefer candidates that the traces support
+          (see trace_votes)
 """
 from dataclasses import dataclass
 import json
 import re
 
-from . import lookups as L
-from . import spec as S
+from . import lookups
+from . import spec as specs
+from .names import words
 
 PRIMITIVES = {"string", "integer", "number", "boolean"}
 ENVELOPE = {"msg", "message", "status", "success", "error", "timestamp"}   # response wrapper fields
 SECRETS = {"token", "password", "authorization", "secret", "bearer"}       # never used as values
-ID_OR_NAME = {"id", "name"}
+ID_OR_NAME = {"id", "name"}   # too common to count as a real match on their own
 
 
-def words(name):
-    """Words of a field name or path, without words that occur everywhere in API paths."""
-    parts = L.stem_tokens(re.sub(r"service(?=/|$)", "", name, flags=re.I))
-    if "ids" in parts:
-        parts = (parts - {"ids"}) | {"id"}
-    return parts - {"api", "service", "list", "by", "for", "get", "put", "post", "delete"}
+# ---------------------------------------------------------------- candidates
 
-
-# --------------------------------------------------------------------------- candidates
 @dataclass
 class Candidate:
-    producer: str    # operation key, e.g. "GET /api/v1/stationservice/stations"
-    field: str       # JSON field the value was in
-    typ: str         # JSON type: string, integer, number or boolean
-    first: object    # first value seen
-    last: object     # last value seen (used for DELETE, so it does not remove the value others use)
+    source: str    # operation that returned the value, e.g. "GET /api/v1/stationservice/stations"
+    field: str     # JSON field the value was in
+    type: str      # "string", "integer", "number" or "boolean"
+    first: object  # first value seen
+    last: object   # last value seen (used for DELETE, so it doesn't remove the value other requests use)
 
 
 def json_type(value):
     return {str: "string", bool: "boolean", int: "integer", float: "number"}[type(value)]
 
 
+def is_skipped(key):
+    """Response keys we don't take values from: wrapper fields and secrets."""
+    return bool(words(key) & SECRETS) or key.lower() in ENVELOPE
+
+
 def response_values(obj, name=""):
-    """(field name, value) for every scalar in a JSON response, at any depth."""
+    """(field name, value) for every scalar in a JSON response, at any depth.
+
+    Only the first 50 items of a list are used. Strings longer than 150
+    characters are skipped.
+    """
     if isinstance(obj, list):
         for item in obj[:50]:
             yield from response_values(item, name)
     elif isinstance(obj, dict):
-        # An identifier may be split into a small object, e.g. {"type": "G", "number": "1234"}.
-        safe = all(not (words(key) & SECRETS) and key.lower() not in ENVELOPE for key in obj)
-        if name and safe and 1 < len(obj) <= 3 and all(type(v) in (str, int) for v in obj.values()):
+        # Some ids are split into a small object, e.g. {"type": "G", "number": "1234"} -> "G1234".
+        small = 1 < len(obj) <= 3 and all(type(v) in (str, int) for v in obj.values())
+        if name and small and not any(is_skipped(k) for k in obj):
             yield name, "".join(str(v) for v in obj.values())
         for key, value in obj.items():
-            if not (words(key) & SECRETS) and key.lower() not in ENVELOPE:
+            if not is_skipped(key):
                 yield from response_values(value, key)
     elif name and obj is not None and (not isinstance(obj, str) or 0 < len(obj) <= 150):
         yield name, obj
 
 
-def _candidates(ops, exchanges):
-    found = {}
+def collect_candidates(ops, exchanges):
+    """Candidates from the successful responses of a list of recorded exchanges."""
+    found = {}   # (source, field, type) -> Candidate
     for exchange in exchanges:
-        if not L.is_success(exchange):
+        if not lookups.is_success(exchange):
             continue
-        op = S.match_op(ops, exchange["method"], exchange["path"])
+        op = specs.find_operation(ops, exchange["method"], exchange["path"])
         if op is None:
             continue
         try:
@@ -86,36 +85,39 @@ def _candidates(ops, exchanges):
             continue
         if isinstance(body, dict) and "data" in body and "status" in body:
             body = body["data"]    # unwrap {"status": 1, "msg": ..., "data": ...}
-        # A bare value has no field name; name it after the last segment of the path.
-        root_name = op["path"].rstrip("/").split("/")[-1].strip("{}") if not isinstance(body, dict) else ""
+        # A bare value has no field name, so name it after the last part of the path.
+        root_name = "" if isinstance(body, dict) else op["path"].rstrip("/").split("/")[-1].strip("{}")
         for field, value in response_values(body, root_name):
             if isinstance(value, str) and (len(value) > 150 or value.startswith("eyJ")):
                 continue           # long texts and JSON web tokens
             key = (op["key"], field, json_type(value))
-            if key not in found:
-                found[key] = Candidate(*key, first=value, last=value)
-            else:
+            if key in found:
                 found[key].last = value
+            else:
+                found[key] = Candidate(*key, first=value, last=value)
     return list(found.values())
 
 
 def candidate_pool(ops, learning_run, fresh_reads=()):
-    """Candidates from the learning run, replaced by fresh reads where both have a value."""
-    pool = {(c.producer, c.field, c.typ): c for c in _candidates(ops, learning_run)}
-    pool.update({(c.producer, c.field, c.typ): c for c in _candidates(ops, fresh_reads)})
+    """Candidates from the learning run. Fresh reads replace them where both have one."""
+    pool = {}
+    for c in collect_candidates(ops, learning_run) + collect_candidates(ops, fresh_reads):
+        pool[(c.source, c.field, c.type)] = c
     return list(pool.values())
 
 
-# --------------------------------------------------------------------------- request fields
-def request_fields(spec, op):
-    """Request fields of an operation that can get an example: scalar path and query
-    parameters, a list body of scalars, and scalar properties of an object body."""
-    for prm in op["op"].get("parameters", []):
-        name, where = prm["name"], prm["in"]
-        if where in ("path", "query") and prm.get("type") in PRIMITIVES:
-            yield {"where": where, "field": name}, prm["type"]
+# ---------------------------------------------------------------- request fields
+
+def fillable_fields(spec, op):
+    """Request fields of an operation that can get an example, with their type:
+    scalar path and query parameters, a body that is a list of scalars, and
+    scalar properties of an object body."""
+    for param in op["spec"].get("parameters", []):
+        name, where = param["name"], param["in"]
+        if where in ("path", "query") and param.get("type") in PRIMITIVES:
+            yield {"where": where, "field": name}, param["type"]
         elif where == "body":
-            body = prm.get("schema", {})
+            body = param.get("schema", {})
             if body.get("type") == "array" and body.get("items", {}).get("type") in PRIMITIVES:
                 yield {"where": where, "field": name, "list": True}, body["items"]["type"]
             definition = body.get("$ref", "").split("/")[-1]
@@ -124,139 +126,164 @@ def request_fields(spec, op):
                     yield {"where": where, "field": key}, prop["type"]
 
 
-def _type_fits(candidate, typ):
-    return candidate.typ == typ or (typ == "number" and candidate.typ == "integer")
+def fields_to_fill(spec, ops):
+    """(op, overlay target, key to set, field name, type) for every field that can get an example."""
+    for op in ops:
+        for field, typ in fillable_fields(spec, op):
+            target = specs.overlay_target(spec, op, field)
+            if target is not None:
+                address, mode = target
+                yield op, address, mode, field["field"], typ
 
 
-def _resource(producer, static_only=False):
-    path = producer.split(" ", 1)[1]
-    if static_only:
-        path = re.sub(r"\{[^}]*\}", "", path)
-    return words(path)
+# ---------------------------------------------------------------- ranking
+
+# The criteria below are compared in this order, and larger wins.
+HTTP_ORDER = [
+    "exact_name",            # the response field has exactly the request field's name
+    "shared_specific",       # more shared words, not counting "id" and "name"
+    "shared",                # more shared words
+    "path_names_field",      # the source's path names the field's resource (/stations for stationId)
+    "path_names_request",    # the source's path names the requested operation's resource
+    "same_service",          # the source is in the same service
+    "is_get",                # the source is a GET
+    "no_path_params",        # the source has no path parameters
+    "short_path",            # the source has a shorter path
+]
+STRONG_ORDER = [
+    "path_names_field", "path_names_request", "same_service",
+    "exact_name", "shared_specific", "shared",
+    "no_path_params", "short_path",
+]
 
 
-def _same_service(producer, op_path):
-    # Paths look like /api/v1/<service>/...; compare the <service> segment.
-    return producer.split("/")[3:4] == op_path.split("/")[3:4]
+def same_service(source, op_path):
+    """Paths look like /api/v1/<service>/...: compare the <service> part."""
+    return source.split("/")[3:4] == op_path.split("/")[3:4]
 
 
-# --------------------------------------------------------------------------- trace support
-def trace_support(registry, target, operations):
-    """For one overlay target: {producer: {column: votes}} from the lookups of the field.
-    A producer gets votes if it is a GET without path parameters that can return values
-    for a lookup (for a database lookup: its traces read the table)."""
+def criteria(c, field, field_words, op, strip_path_params=False):
+    """The name-based criteria of HTTP_ORDER for one candidate."""
+    shared = field_words & words(c.field)
+    source_path = c.source.split(" ", 1)[1]
+    if strip_path_params:
+        source_path = re.sub(r"\{[^}]*\}", "", source_path)
+    resource = words(source_path)
+    request_words = words(op["path"].split("{")[0])
+    return {
+        "exact_name": c.field.lower() == field.lower(),
+        "shared_specific": len(shared - ID_OR_NAME),
+        "shared": len(shared),
+        "path_names_field": len((field_words - ID_OR_NAME) & resource),
+        "path_names_request": len(request_words & resource),
+        "same_service": same_service(c.source, op["path"]),
+        "is_get": c.source.startswith("GET "),
+        "no_path_params": "{" not in c.source,
+        "short_path": -len(c.source),
+    }
+
+
+def type_fits(candidate, typ):
+    return candidate.type == typ or (typ == "number" and candidate.type == "integer")
+
+
+def trace_votes(registry, target, operations):
+    """How strongly the traces support each source for one request field.
+
+    Returns {source operation: {column: votes}}. A source gets votes for each
+    lookup of the field it could answer: for an SQL lookup, its own traces read
+    the same table; for a call lookup, it belongs to the called route
+    (lookups.producers_of_route). Only GET operations without path parameters
+    count. Votes are how often the lookup was seen.
+    """
     votes = {}
     if not registry or target not in registry["targets"]:
         return votes
-    for rule in registry["targets"][target]["rules"].values():
-        if rule["kind"] == "db":
-            producers = registry["readers"].get(rule["table"], {})
+    for lookup in registry["targets"][target]["lookups"].values():
+        if lookup["kind"] == "db":
+            sources = registry["readers"].get(lookup["table"], {})
         else:
-            producers = L.producers_of_route(operations, rule["route"])
-        for producer in producers:
-            if producer in operations and producer.startswith("GET ") and "{" not in producer:
-                column = rule["param"].lower()
-                votes.setdefault(producer, {})
-                votes[producer][column] = votes[producer].get(column, 0) + rule["n"]
+            sources = lookups.producers_of_route(operations, lookup["route"])
+        for source in sources:
+            if source in operations and source.startswith("GET ") and "{" not in source:
+                column = lookup["param"].lower()
+                votes.setdefault(source, {})
+                votes[source][column] = votes[source].get(column, 0) + lookup["seen"]
     return votes
 
 
-# --------------------------------------------------------------------------- selection
-def select_values(spec, ops, pool, registry=None):
-    """The ``http`` rule, or with a registry of lookups the ``trace`` rule.
+# ---------------------------------------------------------------- the three rules
 
-    Returns {overlay target: binding}. A target can belong to several operations (object
-    bodies share one definition), so the best candidate is kept across all of them."""
+def select_values(spec, ops, pool, registry=None):
+    """The `http` rule, or the `trace` rule if a registry of lookups is given.
+
+    Returns {overlay target: binding}. Object bodies share definitions, so one
+    target can belong to several operations; the best candidate over all of
+    them is kept.
+    """
     operations = {o["key"] for o in ops}
-    best = {}
-    for op in ops:
-        op_words = words(op["path"].split("{")[0])
-        for field_ref, typ in request_fields(spec, op):
-            target = S.target_of(spec, op, field_ref)
-            if target is None:
+    best = {}   # overlay target -> (rank, binding)
+    for op, target, mode, field, typ in fields_to_fill(spec, ops):
+        field_words = words(field)
+        votes = trace_votes(registry, target, operations)
+        for c in pool:
+            if not type_fits(c, typ):
                 continue
-            address, mode = target
-            field = field_ref["field"]
-            field_words = words(field)
-            support = trace_support(registry, address, operations)
-            for c in pool:
-                if not _type_fits(c, typ):
-                    continue
-                shared = field_words & words(c.field)
-                producer_support = support.get(c.producer, {})
-                column_match = producer_support.get(c.field.lower(), 0)
-                # In a trace-supported producer, a field that shares a word with the request
-                # field is also accepted when no response field is named like the column.
-                supported = column_match or (max(producer_support.values(), default=0) if shared else 0)
-                if not shared and not supported:
-                    continue
-                resource = _resource(c.producer)
-                rank = (
-                    bool(column_match),                          # trace: producer reads the table, field named like the column
-                    bool(supported),                             # trace: producer reads the table
-                    supported,                                   # trace: how often the lookup was seen
-                    c.field.lower() == field.lower(),            # 1. exact field name
-                    len(shared - ID_OR_NAME), len(shared),       # 2. more shared words
-                    len((field_words - ID_OR_NAME) & resource),  # 3. path names the field's resource
-                    len(op_words & resource),                    # 4. path names the operation's resource
-                    _same_service(c.producer, op["path"]),       # 5. same service
-                    c.producer.startswith("GET "),               # 6. GET producer
-                    "{" not in c.producer,                       # 7. no path parameters
-                    -len(c.producer),                            # 8. shorter path
-                    c.producer, c.field)                         # stable tie-break
-                if address not in best or rank > best[address][0]:
-                    best[address] = (rank, _binding(c, op, field, mode, "trace" if supported else "http"))
-    return {address: binding for address, (_rank, binding) in best.items()}
+            shared = field_words & words(c.field)
+            source_votes = votes.get(c.source, {})
+            # Votes for the response field named like the searched column ...
+            column_votes = source_votes.get(c.field.lower(), 0)
+            # ... or, if the names share a word, any votes for this source.
+            supported = column_votes or (max(source_votes.values(), default=0) if shared else 0)
+            if not shared and not supported:
+                continue
+            k = criteria(c, field, field_words, op)
+            rank = ((bool(column_votes), bool(supported), supported)
+                    + tuple(k[name] for name in HTTP_ORDER)
+                    + (c.source, c.field))      # stable tie-break
+            if target not in best or rank > best[target][0]:
+                best[target] = (rank, make_binding(c, op, field, mode, "trace" if supported else "http"))
+    return {target: binding for target, (_rank, binding) in best.items()}
 
 
 def select_values_strong(spec, ops, pool):
-    """The ``strong`` rule: GET producers only, path criteria before name criteria."""
-    pool = [c for c in pool if c.producer.startswith("GET ")]
+    """The `strong` rule: GET sources only, path criteria before name criteria."""
+    pool = [c for c in pool if c.source.startswith("GET ")]
     best = {}
-    for op in ops:
-        op_words = words(op["path"].split("{")[0])
-        for field_ref, typ in request_fields(spec, op):
-            target = S.target_of(spec, op, field_ref)
-            if target is None:
+    for op, target, mode, field, typ in fields_to_fill(spec, ops):
+        field_words = words(field)
+        for c in pool:
+            if not type_fits(c, typ) or not field_words & words(c.field):
                 continue
-            address, mode = target
-            field = field_ref["field"]
-            field_words = words(field)
-            for c in pool:
-                if not _type_fits(c, typ):
-                    continue
-                shared = field_words & words(c.field)
-                if not shared:
-                    continue
-                resource = _resource(c.producer, static_only=True)
-                rank = (
-                    len((field_words - ID_OR_NAME) & resource),  # 3. path names the field's resource
-                    len(op_words & resource),                    # 4. path names the operation's resource
-                    _same_service(c.producer, op["path"]),       # 5. same service
-                    c.field.lower() == field.lower(),            # 1. exact field name
-                    len(shared - ID_OR_NAME), len(shared),       # 2. more shared words
-                    "{" not in c.producer,                       # 7. no path parameters
-                    -len(c.producer),                            # 8. shorter path
-                    c.producer, c.field)                         # stable tie-break
-                if address not in best or rank > best[address][0]:
-                    best[address] = (rank, _binding(c, op, field, mode, "http-strong"))
-    return {address: binding for address, (_rank, binding) in best.items()}
+            k = criteria(c, field, field_words, op, strip_path_params=True)
+            rank = tuple(k[name] for name in STRONG_ORDER) + (c.source, c.field)
+            if target not in best or rank > best[target][0]:
+                best[target] = (rank, make_binding(c, op, field, mode, "http-strong"))
+    return {target: binding for target, (_rank, binding) in best.items()}
 
 
-def _binding(candidate, op, field, mode, rule):
-    value = candidate.last if op["method"] == "DELETE" else candidate.first
-    return {"mode": mode, "value": value, "producer": candidate.producer, "field": field,
-            "source_field": candidate.field, "op": op["key"], "rule": rule}
+def make_binding(c, op, field, mode, rule):
+    """The chosen value for one field, and where it came from."""
+    value = c.last if op["method"] == "DELETE" else c.first
+    return {"mode": mode, "value": value, "producer": c.source, "field": field,
+            "source_field": c.field, "op": op["key"], "rule": rule}
 
 
-# --------------------------------------------------------------------------- output
+# ---------------------------------------------------------------- output
+
 def write_overlay(path, bindings):
-    """Write the chosen values as an OpenAPI Overlay 1.0.0 document. Path and query
-    parameters get ``x-example`` (Swagger 2.0), body properties get ``example``."""
-    actions = [{"target": target, "update": {b["mode"]: b["value"]},
-                "description": "%s of %s: value of '%s' from %s (%s rule)" % (
-                    b["field"], b["op"], b["source_field"], b["producer"], b["rule"])}
-               for target, b in sorted(bindings.items())]
+    """Write the chosen values as an OpenAPI Overlay 1.0.0 file.
+
+    Path and query parameters get `x-example` (Swagger 2.0), body properties get `example`.
+    """
+    actions = []
+    for target, b in sorted(bindings.items()):
+        actions.append({
+            "target": target,
+            "update": {b["mode"]: b["value"]},
+            "description": "%s of %s: value of '%s' from %s (%s rule)" % (
+                b["field"], b["op"], b["source_field"], b["producer"], b["rule"]),
+        })
     with open(path, "w") as fh:
         json.dump({"overlay": "1.0.0", "info": {"title": "trace-derived examples", "version": "1"},
                    "actions": actions}, fh, indent=1)

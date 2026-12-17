@@ -1,54 +1,46 @@
 # TraceSeed
 
-**TraceSeed helps a black-box REST API test generator send requests that the system under test accepts.** It reads the distributed traces of a first test run to find out which request fields the system looks up in its database. Then it picks existing values for those fields from the system's own responses, and gives them to the generator for a second run.
+TraceSeed picks input values for a black-box REST API test generator by looking at distributed traces.
 
-The generator is not changed. TraceSeed passes the values as examples in an [OpenAPI Overlay](https://spec.openapis.org/overlay/v1.0.0.html), a small file that patches the API specification.
+I wrote it for my master's thesis, *Analyzing Traces for REST API Testing* (Qisheng Yuan, University of Helsinki, 2026, Chapter 5). So far it has only been used with [EvoMaster](https://github.com/WebFuzzing/EvoMaster) 6.2.0 in black-box mode, on the [Train Ticket](https://github.com/FudanSELab/train-ticket) system, with traces from [Apache SkyWalking](https://skywalking.apache.org/).
 
-TraceSeed was built for the master's thesis *Analyzing Traces for REST API Testing* (Qisheng Yuan, University of Helsinki, 2026), Chapter 5. There it was used with [EvoMaster](https://github.com/WebFuzzing/EvoMaster) 6.2.0 in black-box mode on the [Train Ticket](https://github.com/FudanSELab/train-ticket) benchmark, traced with [Apache SkyWalking](https://skywalking.apache.org/).
+## Why
 
-## The problem
-
-A black-box generator only sees HTTP responses. Suppose it calls
+A black-box test generator does not know what is in the database of the system it tests. Take this endpoint from Train Ticket:
 
 ```
 GET /stations/name/{stationIdForName}
 ```
 
-with a random value. The service searches its database, finds nothing and answers "Station not found". The generator cannot tell what value would have worked. The name of the parameter does not help much either: `stationIdForName` contains both *id* and *name*.
+The generator sends some random value, the service finds no such station and answers "Station not found". The generator learns nothing from that, and most of its requests to endpoints like this fail. The parameter name does not help much either, because `stationIdForName` contains both "id" and "name".
 
-The trace of that request shows what the service searched for:
+The trace of the request shows what the service actually searched for:
 
 ```sql
 select ... from station station0_ where station0_.id=?
 ```
 
-So the parameter needs a station **id**. A list of stations with their ids is available from `GET /stations`, and its traces show that it reads the same `station` table. TraceSeed puts one of those ids into the overlay as the example for `stationIdForName`.
+So the parameter is a station id. In the same run, `GET /stations` already returned a list of stations with their ids. TraceSeed takes one of those ids and tells the generator to try it.
 
-## How it works
+## What it does
 
-```mermaid
-flowchart LR
-    A["1. Learning run<br/>generator + recording proxy<br/>tracing on"] --> B["requests.jsonl<br/>traces.jsonl"]
-    B --> C["2. Find lookups<br/>field → table.column"]
-    B --> D["3. Collect values<br/>from successful responses"]
-    C --> E["Choose one value<br/>per field"]
-    D --> E
-    E --> F["overlay.json"]
-    F --> G["4. Final run<br/>same generator + overlay"]
-```
+You run the generator twice.
 
-1. **Learning run.** Run the generator once against the system, through TraceSeed's recording proxy, with tracing on. Export the traces of the run.
-2. **Find lookups.** For every recorded request, TraceSeed looks at the traces it caused. A field is *looked up* if
-   - a database statement searches a table and column whose names share words with the field name (`stationIdForName` → `station.id`), or
-   - the value of the field appears in the URL of a call to another service.
-3. **Choose values.** Every scalar value in a successful response is a candidate, together with the operation that returned it (its *producer*) and its JSON field. For each request field, TraceSeed chooses one candidate whose field name shares a word with it. With traces, it first prefers producers that read the looked-up table, and the response field named like the searched column.
-4. **Final run.** Run the generator again with the overlay. EvoMaster reads it with `--overlay overlay.json` and uses an example with the probability given by `--probRestExamples`.
+1. **Learning run.** Run the generator as usual, but send its requests through TraceSeed's small proxy so they get saved, and keep tracing on. Afterwards, export the traces.
+2. TraceSeed matches every saved request to its traces (by time) and checks two things:
+   - Is there an SQL statement whose table and column look like the parameter name? (`stationIdForName` matches `station.id`)
+   - Does the parameter's value show up in the URL of a call to another service?
+3. It collects the values from all successful responses of the learning run and picks one for each parameter. When the traces showed a lookup in, say, `station.id`, it prefers values from an endpoint whose traces also read the `station` table, taken from the response field `id`.
+4. It writes the chosen values into an [OpenAPI Overlay](https://spec.openapis.org/overlay/v1.0.0.html). That is a small JSON file that adds examples to the API spec without editing the spec itself.
+5. **Final run.** Run the generator again with `--overlay overlay.json`. The generator itself is not modified.
 
-TraceSeed is a rule-based Python program. It uses no language model, no source code of the system and no direct database access. It needs Python 3.8 or newer and nothing outside the standard library.
+It is plain rule-based Python. It does not use a language model, the system's source code or direct database access. It needs Python 3.8 or newer and nothing outside the standard library.
 
-## Try it without a running system
+## Quick try
 
-The `example/` folder holds a tiny recorded run of a station service: one list request and two failed lookups, with their traces.
+The `example/` folder contains a tiny saved run of a station service: one call to `GET /stations`, two failed lookups, and their traces. You don't need a running system for this.
+
+First, see what the traces say about each parameter:
 
 ```console
 $ python -m traceseed lookups --spec example/spec.json \
@@ -60,31 +52,31 @@ GET /api/v1/stationservice/stations/name/{stationIdForName} stationIdForName    
 table station              read by GET /api/v1/stationservice/stations
 ```
 
-Now choose values once without traces (`--rule http`) and once with them (`--rule trace`, the default):
+Then pick values once without traces and once with them:
 
 ```console
 $ python -m traceseed select --spec example/spec.json --requests example/requests.jsonl \
-      --rule http --out overlay_http.json --bindings bindings_http.json
+      --rule http --out overlay_http.json
 $ python -m traceseed select --spec example/spec.json --requests example/requests.jsonl \
-      --traces example/traces.jsonl --out overlay.json --bindings bindings.json
+      --traces example/traces.jsonl --out overlay.json
 ```
 
-| Request field | Without traces | With traces |
-|---|---|---|
-| `stationNameForId` | `Shanghai` (a name) | `Shanghai` (a name) ✓ |
-| `stationIdForName` | `Shanghai` (a name) ✗ | `st-001` (an id) ✓ |
+What you get:
 
-From the names alone, both fields look equally like a name and an id. The traces settle it.
+- `stationNameForId`: both versions pick `Shanghai`, a station name. That is right.
+- `stationIdForName`: without traces it also gets `Shanghai`, which is wrong. With traces it gets `st-001`, a station id.
 
-## Using it with a real system
+Open `overlay.json` to see exactly what EvoMaster will receive.
+
+## Running it on a real system
 
 ```sh
-# 1. Learning run: record the requests through the proxy, one request at a time
+# 1. Learning run: save the requests through the proxy
 python -m traceseed record --target http://localhost:8080 --port 8090 --out requests.jsonl &
 java -jar evomaster.jar --blackBox true --problemType REST \
      --bbSwaggerUrl file:///path/to/spec.json --bbTargetUrl http://localhost:8090 \
      --maxTime 5m --outputFolder learning
-# stop the proxy and note the start and end time of the run (UTC)
+# stop the proxy and write down when the run started and ended (UTC)
 
 # 2. Export the traces of that time window from SkyWalking
 python -m traceseed export --oap http://localhost:12800/graphql \
@@ -93,7 +85,7 @@ python -m traceseed export --oap http://localhost:12800/graphql \
 # 3. Optional: restore the database, then read the values that exist now
 python -m traceseed reads --spec spec.json --base-url http://localhost:8080 --out reads.json
 
-# 4. Choose values and write the overlay
+# 4. Pick values and write the overlay
 python -m traceseed select --spec spec.json --requests requests.jsonl --traces traces.jsonl \
      --reads reads.json --gateway-service ts-gateway-service --out overlay.json
 
@@ -103,55 +95,48 @@ java -jar evomaster.jar --blackBox true --problemType REST \
      --overlay overlay.json --probRestExamples 0.5 --maxTime 5m --outputFolder final
 ```
 
-Notes:
+A few things to know:
 
-- `reads` and `select --reads` matter if the learning run changed the data. Values read after a restore exist when the final run starts. A bearer token can be given with `--token` or the environment variable `TRACESEED_TOKEN`.
-- `--gateway-service` names an API gateway. Requests rejected at the gateway produce traces with only gateway spans, and these are ignored.
-- `--bindings bindings.json` also writes, for every chosen value, where it came from and whether traces supported it.
+- **Send one request at a time in the learning run.** Traces are matched to requests by their timestamps, so overlapping requests get mixed up.
+- **Step 3** is for when the learning run created or deleted data. `reads` calls every GET endpoint that has no parameters and saves the answers. If you pass that file to `select --reads`, those values are used first, because they really exist when the final run starts. If the API needs a login, give a bearer token with `--token` or the `TRACESEED_TOKEN` environment variable.
+- **`--gateway-service`** is the name of the API gateway. Requests that the gateway rejects only produce gateway spans, and TraceSeed skips those traces.
+- **`--probRestExamples`** is EvoMaster's setting for how often it uses an example value instead of making one up.
+- Add `--bindings bindings.json` to `select` if you want a file that says, for every chosen value, where it came from and whether the traces supported it.
 
-## Selection rules
+## The three rules
 
-`select --rule` chooses how candidates are ranked. The three rules are the three arms compared in the thesis.
+Usually several saved values could fit a parameter. `select --rule` decides which one wins. These are the three versions compared in the thesis.
 
-| Rule | Uses traces | Ranking |
-|---|---|---|
-| `trace` (default) | yes | Trace support first (see step 3), then as `http`. |
-| `http` | no | Exact field name, more shared words, producer path names the resource, same service, GET producer, shorter path. |
-| `strong` | no | GET producers only. Producer path names the resource before the name criteria. |
+- `trace` (default) uses the traces as described above. When the traces don't decide, it falls back to `http`.
+- `http` uses only names. It prefers an exact field-name match, then more shared words, then an endpoint whose path names the same resource (for example `/stations` for `stationId`), then the same service, then GET endpoints, then shorter paths.
+- `strong` is a stricter `http`. It only takes values from GET responses, and it looks at the endpoint path before the field name.
 
 ## Input files
 
-| File | Written by | Content |
-|---|---|---|
-| specification | you | Swagger 2.0 JSON. OpenAPI 3 has not been tested. |
-| `requests.jsonl` | `record` | One exchange per line: `t0`, `t1` (epoch milliseconds), `method`, `path`, `req`, `status`, `resp`. |
-| `traces.jsonl` | `export` | One trace per line: `{"traceId": ..., "spans": [...]}` with SkyWalking span fields. Database spans need the `db.statement` tag. |
-| `reads.json` | `reads` | Responses of all GET operations without parameters. |
+- **API spec**: Swagger 2.0 JSON. OpenAPI 3 has not been tested.
+- **`requests.jsonl`** (written by `record`): one request per line, with `t0` and `t1` (start and end, epoch milliseconds), `method`, `path`, `req`, `status` and `resp`.
+- **`traces.jsonl`** (written by `export`): one trace per line, `{"traceId": ..., "spans": [...]}`, with SkyWalking's span fields. Database spans need the `db.statement` tag. Traces from another tracer, such as OpenTelemetry, should work after converting them to this shape.
+- **`reads.json`** (written by `reads`): the responses of all GET endpoints without parameters.
 
-Traces are matched to requests by time, so the learning run must send one request at a time. Traces from another tracer, such as OpenTelemetry, can be used after converting them to this shape.
+## Where things are in the code
 
-## Code
+- `traceseed/lookups.py`: step 2, finding lookups in the traces
+- `traceseed/values.py`: step 3, collecting values, the three rules (`HTTP_ORDER`, `STRONG_ORDER`), writing the overlay
+- `traceseed/names.py`: splitting names into words, which is how everything gets matched
+- `traceseed/traces.py`: reading trace files and matching traces to requests
+- `traceseed/spec.py`: reading the API spec
+- `traceseed/record.py`, `skywalking.py`, `reads.py`: the `record`, `export` and `reads` commands
+- `traceseed/__main__.py`: the command line
 
-| File | What it does |
-|---|---|
-| `traceseed/lookups.py` | Step 2: finds lookups in the traces (database statements and calls to other services). |
-| `traceseed/values.py` | Step 3: collects candidate values, ranks them with the three rules and writes the overlay. |
-| `traceseed/spec.py` | Reads the specification, matches requests to operations, addresses overlay targets. |
-| `traceseed/traces.py` | Reads trace files and matches traces to requests by time. |
-| `traceseed/record.py` | The recording proxy (`record`). |
-| `traceseed/skywalking.py` | Trace export from SkyWalking (`export`). |
-| `traceseed/reads.py` | Fresh reads after a restore (`reads`). |
-| `traceseed/__main__.py` | The command line. |
+## Thesis setup
 
-## Reproducing the thesis
-
-In the thesis, the learning run and the final run each took five minutes with EvoMaster's SMARTS algorithm, and fresh reads were taken after the database restore before the final run. On the stored learning runs of all ten seeds, this code chooses exactly the same values as in the thesis experiment, for all three rules.
+In the thesis, both runs took five minutes with EvoMaster's SMARTS algorithm, and the database was restored and read again (step 3) before the final run. On the saved learning runs of all ten seeds, this code picks the same values as the thesis experiment did, for all three rules.
 
 ## Limitations
 
-- TraceSeed only uses what the traces show about where a field is looked up. It does not change how the generator searches or which tests it keeps.
-- Fields are matched to tables, columns and responses by the words in their names. Systems with unusual naming may need other rules.
-- It has been used on one system (Train Ticket), with one tracer (SkyWalking 8) and one generator (EvoMaster 6.2.0).
+- TraceSeed only changes which example values the generator gets. It does not change how the generator searches or which tests it keeps.
+- Parameters are matched to tables, columns and response fields by the words in their names. A system with unusual naming may need different rules.
+- It has only been tried on one system (Train Ticket), one tracer (SkyWalking 8) and one generator (EvoMaster 6.2.0).
 
 ## License
 
